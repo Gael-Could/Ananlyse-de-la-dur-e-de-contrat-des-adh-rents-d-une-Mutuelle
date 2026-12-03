@@ -1,0 +1,260 @@
+---
+title: "Analyse de la durée de maintien des contrats d'une mutuelle"
+author: "Perrin Gael Kibiti"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    theme: flatly
+  pdf_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 8,
+  fig.height = 4.8
+)
+library(survival)
+```
+
+# Introduction
+
+La fidélisation des adhérents est un enjeu majeur pour une mutuelle. Comme nous, une résiliation précoce empêche d'amortir les coûts d'acquisition d'un contrat. Cette étude analyse le fichier `Duree_Mutuelle.csv` ($n = 953$ adhérents ayant souscrit entre $2000.00$ et $2006.34$), suivi jusqu'à la date d'extraction administrative $\tau = 2015.80$.
+
+L'objectif est double :
+
+1. **Identifier les déterminants de la rupture de contrat** parmi les caractéristiques disponibles : l'âge (`AGE`), le statut de propriétaire (`PROP`), la catégorie socio-professionnelle (`PROF`) et le genre (`HOMME`).
+2. **Estimer et prédire la durée de maintien** à l'aide des méthodes d'analyse de survie adaptées aux données censurées à droite (estimateur de Kaplan-Meier, test du log-rang, modèle de Cox et modèle paramétrique à vie accélérée AFT).
+
+# Préparation des données et analyse descriptive
+
+## Construction des variables de survie
+
+Pour chaque adhérent $i$, la durée observée vaut $T_i = \min(\tilde{T}_i, C_i) = \text{FINOBS}_i - \text{DEBUT}_i$ et l'indicateur de rupture vaut $\Delta_i = \mathbf{1}_{\{\text{FINOBS}_i < 2015{,}80\}}$.
+
+```{r import-data}
+df <- read.csv("Duree_Mutuelle.csv", sep = ";", dec = ",", header = TRUE)
+
+df$T     <- round(df$FINOBS - df$DEBUT, 4)
+df$DELTA <- as.integer(df$FINOBS < 2015.80)
+
+df$PROP_f  <- factor(df$PROP, levels = c(0, 1), labels = c("Non-propriétaire", "Propriétaire"))
+df$HOMME_f <- factor(df$HOMME, levels = c(0, 1), labels = c("Femme", "Homme"))
+df$PROF_f  <- factor(df$PROF, levels = 1:8,
+                     labels = c("Agriculteur", "Artisan", "Cadre",
+                                "Prof. interm.", "Employé", "Ouvrier",
+                                "Retraité", "Autre"))
+df$CADRE   <- as.integer(df$PROF == 3)
+df$AGE_cl  <- cut(df$AGE, breaks = c(0, 39, 45, 51, 100),
+                  labels = c("<= 39 ans", "40-45 ans", "46-51 ans", "> 51 ans"))
+
+cat("Nombre total d'adhérents :", nrow(df), "\n")
+cat("Ruptures observées (DELTA = 1) :", sum(df$DELTA == 1),
+    sprintf("(%.2f%%)\n", 100 * mean(df$DELTA == 1)))
+cat("Contrats censurés  (DELTA = 0) :", sum(df$DELTA == 0),
+    sprintf("(%.2f%%)\n", 100 * mean(df$DELTA == 0)))
+```
+
+## Statistiques descriptives univariées et bivariées
+
+```{r desc-stats}
+summary(df[, c("AGE", "DEBUT", "FINOBS", "T")])
+
+# Répartition par CSP et taux de rupture
+tab_prof <- table(CSP = df$PROF_f, Rupture = df$DELTA)
+cbind(tab_prof, Taux_rupture_pct = round(100 * prop.table(tab_prof, 1)[, "1"], 1))
+```
+
+```{r plot-desc, fig.cap="Distribution de l'âge et des durées observées selon le statut de censure."}
+par(mfrow = c(1, 2))
+
+hist(df$AGE, breaks = 20, col = "#1B365D", border = "white",
+     main = "Distribution de l'âge (n = 953)",
+     xlab = "Âge (en années)", ylab = "Effectif")
+abline(v = mean(df$AGE), col = "#C0392B", lwd = 2, lty = 2)
+
+boxplot(T ~ factor(DELTA, labels = c("Censuré (0)", "Rupture (1)")), data = df,
+        col = c("#008080", "#C0392B"),
+        main = "Durée observée T selon le statut",
+        xlab = "Statut à l'extraction", ylab = "Durée T (en années)")
+```
+
+**Principaux constats descriptifs :**
+
+- La base ne contient aucune valeur manquante. On relève une anomalie ponctuelle sur l'observation `Obs = 952` (`AGE = 6` ans et `PROF = 1` Agriculteur), dont nous vérifierons plus loin qu'elle n'affecte pas les estimations.
+- Les propriétaires sont en moyenne plus âgés de $6{,}1$ ans que les non-propriétaires ($49{,}7$ ans contre $43{,}5$ ans), et les retraités ont tous entre $60$ et $69$ ans : l'âge constitue donc un facteur de confusion potentiel à contrôler en régression.
+
+# Analyse non-paramétrique : Kaplan-Meier et tests du log-rang
+
+## Courbe de survie globale
+
+```{r km-global}
+km_global <- survfit(Surv(T, DELTA) ~ 1, data = df, conf.type = "plain")
+print(km_global, print.rmean = TRUE, rmean = 15.80)
+quantile(km_global, probs = c(0.25, 0.50, 0.75))
+
+plot(km_global, conf.int = TRUE, col = "#1B365D", lwd = 2,
+     xlab = "Durée du contrat t (en années)",
+     ylab = "Probabilité de maintien S(t)",
+     main = "Estimateur de Kaplan-Meier global (IC à 95%)")
+abline(h = 0.5, col = "#C0392B", lty = 2)
+```
+
+La durée médiane de maintien estimée par Kaplan-Meier s'élève à **$11{,}57$ ans** ($\text{IC}_{95\%} = [11{,}09\,;\,12{,}24]$), et le temps moyen de maintien restreint à $15{,}80$ ans vaut **$11{,}10$ ans**.
+
+## Comparaison par sous-groupes et tests du log-rang
+
+```{r logrank-tests}
+for (v in c("PROP_f", "HOMME_f", "PROF_f", "AGE_cl")) {
+  f_v <- as.formula(paste("Surv(T, DELTA) ~", v))
+  lr  <- survdiff(f_v, data = df, rho = 0)
+  pval <- 1 - pchisq(lr$chisq, length(lr$n) - 1)
+  cat(sprintf("%-8s : chi2 = %6.2f (ddl = %d, p = %.3g)\n",
+              v, lr$chisq, length(lr$n) - 1, pval))
+}
+```
+
+```{r plot-km-groups, fig.height=7, fig.cap="Courbes de survie de Kaplan-Meier par sous-groupes."}
+par(mfrow = c(2, 2))
+
+plot(survfit(Surv(T, DELTA) ~ PROP_f, data = df), col = c("#008080", "#D97706"), lwd = 2,
+     main = "Selon la propriété (PROP)", xlab = "Années", ylab = "S(t)")
+legend("bottomleft", legend = c("Non-propriétaire", "Propriétaire"),
+       col = c("#008080", "#D97706"), lwd = 2, bty = "n", cex = 0.85)
+
+plot(survfit(Surv(T, DELTA) ~ HOMME_f, data = df), col = c("#C0392B", "#1B365D"), lwd = 2,
+     main = "Selon le genre (HOMME)", xlab = "Années", ylab = "S(t)")
+legend("bottomleft", legend = c("Femme", "Homme"),
+       col = c("#C0392B", "#1B365D"), lwd = 2, bty = "n", cex = 0.85)
+
+plot(survfit(Surv(T, DELTA) ~ CADRE, data = df), col = c("#64748B", "#1E8449"), lwd = 2,
+     main = "Cadres vs Non-cadres", xlab = "Années", ylab = "S(t)")
+legend("bottomleft", legend = c("Non-cadre", "Cadre"),
+       col = c("#64748B", "#1E8449"), lwd = 2, bty = "n", cex = 0.85)
+
+plot(survfit(Surv(T, DELTA) ~ AGE_cl, data = df),
+     col = c("#C0392B", "#D97706", "#008080", "#1B365D"), lwd = 2,
+     main = "Par quartiles d'âge", xlab = "Années", ylab = "S(t)")
+legend("bottomleft", legend = levels(df$AGE_cl),
+       col = c("#C0392B", "#D97706", "#008080", "#1B365D"), lwd = 2, bty = "n", cex = 0.8)
+```
+
+En analyse univariée :
+
+- **Propriété (`PROP`) :** Aucune différence apparente ($p = 0{,}717$).
+- **Genre (`HOMME`) :** Les hommes conservent leur contrat nettement plus longtemps que les femmes (médiane $14{,}83$ ans contre $10{,}92$ ans, $p = 6{,}0 \times 10^{-6}$).
+- **CSP (`PROF`) :** Forte hétérogénéité ($p < 2 \times 10^{-16}$), portée par la rétention exceptionnelle des **cadres** ($18{,}2\%$ de ruptures seulement) et, dans une moindre mesure, des retraités.
+- **Âge (`AGE`) :** La fidélité augmente significativement avec l'âge ($p = 6{,}2 \times 10^{-5}$).
+
+# Modélisation par régression et adéquation
+
+## Modèle semi-paramétrique de Cox
+
+Nous comparons le modèle complet (incluant toutes les modalités de `PROF`) au modèle parcimonieux réduit retenant l'indicatrice `CADRE`.
+
+```{r cox-models}
+df$PROF_ref <- relevel(df$PROF_f, ref = "Employé")
+
+cox_full <- coxph(Surv(T, DELTA) ~ AGE + PROP + HOMME + PROF_ref, data = df)
+cox_red  <- coxph(Surv(T, DELTA) ~ AGE + PROP + HOMME + CADRE, data = df)
+
+anova(cox_red, cox_full)
+summary(cox_red)
+```
+
+Le test du rapport de vraisemblance confirme que les six autres CSP n'apportent pas d'information supplémentaire par rapport à la dichotomie `CADRE` vs Non-cadre ($p = 0{,}47$). En ajustant simultanément sur toutes les variables :
+
+- L'effet apparent des retraités disparaît (il s'expliquait par leur âge élevé).
+- À âge et CSP identiques, **être propriétaire (`PROP = 1`) augmente significativement le risque de rupture de $+28{,}8\%$** ($\text{HR} = 1{,}29$, $p = 0{,}017$), effet qui était masqué en univarié par l'âge plus avancé des propriétaires.
+- Être **cadre** ($\text{HR} = 0{,}14$), **homme** ($\text{HR} = 0{,}62$) et **plus âgé** ($\text{HR} = 0{,}97$ par année) réduisent fortement le risque de résiliation.
+
+## Diagnostic d'adéquation du modèle de Cox
+
+```{r cox-diag}
+zph_red <- cox.zph(cox_red)
+print(zph_red)
+
+par(mfrow = c(1, 2))
+plot(zph_red[3], main = "Résidus de Schoenfeld : HOMME")
+abline(h = 0, col = "#C0392B", lty = 2)
+
+plot(zph_red[4], main = "Résidus de Schoenfeld : CADRE")
+abline(h = 0, col = "#C0392B", lty = 2)
+```
+
+Le test des résidus de Schoenfeld rejette l'hypothèse de proportionnalité des risques ($p = 9{,}4 \times 10^{-8}$) : les effets protecteurs de `CADRE`, `HOMME` et `AGE` sont très marqués durant les premières années du contrat puis s'atténuent avec l'ancienneté.
+
+## Modèle paramétrique AFT log-normal et prédictions
+
+Pour tenir compte de cette dynamique non proportionnelle et disposer de prédictions directes de durée, nous comparons plusieurs modèles paramétriques à vie accélérée (AFT) : $\log \tilde{T}_i = \gamma_0 + \gamma^\top X_i + \sigma \varepsilon_i$.
+
+```{r aft-models}
+sr_exp <- survreg(Surv(T, DELTA) ~ AGE + PROP + HOMME + CADRE, data = df, dist = "exponential")
+sr_wb  <- survreg(Surv(T, DELTA) ~ AGE + PROP + HOMME + CADRE, data = df, dist = "weibull")
+sr_ll  <- survreg(Surv(T, DELTA) ~ AGE + PROP + HOMME + CADRE, data = df, dist = "loglogistic")
+sr_ln  <- survreg(Surv(T, DELTA) ~ AGE + PROP + HOMME + CADRE, data = df, dist = "lognormal")
+
+data.frame(
+  Modele = c("Exponentiel", "Weibull", "Log-logistique", "Log-normal"),
+  AIC    = round(c(AIC(sr_exp), AIC(sr_wb), AIC(sr_ll), AIC(sr_ln)), 1)
+)
+
+summary(sr_ln)
+```
+
+Le modèle **AFT log-normal** obtient de loin le meilleur critère AIC ($4056{,}9$). Son adéquation est validée par l'alignement des résidus de Cox-Snell sur la première bissectrice $y = x$ :
+
+```{r cox-snell, fig.cap="Validation du modèle AFT log-normal par les résidus de Cox-Snell."}
+z_ln <- (log(df$T) - predict(sr_ln, type = "lp")) / sr_ln$scale
+r_ln <- -log(1 - pnorm(z_ln))
+km_cs <- survfit(Surv(r_ln, df$DELTA) ~ 1)
+
+plot(km_cs$time, -log(km_cs$surv), type = "s", col = "#1B365D", lwd = 2,
+     xlim = c(0, 2.2), ylim = c(0, 2.2),
+     xlab = "Résidus de Cox-Snell", ylab = "Risque cumulé estimé",
+     main = "Adéquation globale (résidus de Cox-Snell)")
+abline(0, 1, col = "#C0392B", lty = 2, lwd = 1.8)
+```
+
+Enfin, nous illustrons les durées médianes et probabilités de maintien prédites pour cinq profils-types :
+
+```{r predictions}
+profils <- data.frame(
+  Profil = c("F, 30 ans, non-cadre, prop.",
+             "F, 45 ans, non-cadre, non-prop.",
+             "H, 45 ans, non-cadre, non-prop.",
+             "F, 55 ans, cadre, non-prop.",
+             "H, 55 ans, cadre, non-prop."),
+  AGE   = c(30, 45, 45, 55, 55),
+  PROP  = c(1,  0,  0,  0,  0),
+  HOMME = c(0,  0,  1,  0,  1),
+  CADRE = c(0,  0,  0,  1,  1)
+)
+
+mu_hat  <- predict(sr_ln, newdata = profils, type = "lp")
+sig_hat <- sr_ln$scale
+
+res_pred <- data.frame(
+  Profil      = profils$Profil,
+  Mediane_ans = round(exp(mu_hat), 2),
+  S_5ans_pct  = round(100 * (1 - pnorm((log(5)  - mu_hat) / sig_hat)), 1),
+  S_10ans_pct = round(100 * (1 - pnorm((log(10) - mu_hat) / sig_hat)), 1),
+  S_15ans_pct = round(100 * (1 - pnorm((log(15) - mu_hat) / sig_hat)), 1)
+)
+res_pred
+```
+
+# Conclusion
+
+Cette analyse économétrique de la durée d'adhésion des $953$ clients de la mutuelle met en évidence trois résultats essentiels :
+
+1. **Une durée médiane de maintien de $11{,}57$ ans :** La prise en compte rigoureuse de la censure administrative à droite ($36{,}8\%$ des contrats toujours actifs en $2015{,}80$) via l'estimateur de Kaplan-Meier évite la sous-estimation induite par les moyennes brutes.
+2. **Quatre déterminants clés de la fidélité :** Le statut de **cadre** est de loin le premier facteur de rétention (durée médiane multipliée par $2{,}72$), suivi du **genre masculin** ($+35{,}4\%$) et de **l'âge à la souscription** ($+2{,}0\%$ par année). À l'inverse, une fois l'âge contrôlé, le statut de **propriétaire** raccourcit la durée médiane de $-11{,}5\%$.
+3. **Un risque concentré sur les premières années :** Les diagnostics sur les résidus de Schoenfeld et le modèle AFT log-normal montrent que les écarts de résiliation entre profils sont maximaux entre $2$ et $6$ ans d'ancienneté. Les actions de fidélisation de la mutuelle gagneraient donc à cibler prioritairement les jeunes adhérents non-cadres (en particulier les femmes propriétaires) au cours des premières années suivant leur souscription.
